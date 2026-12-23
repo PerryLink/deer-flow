@@ -65,7 +65,14 @@ async def _drain_task_after_cancellation[T](task: asyncio.Future[T]) -> T:
                 return task.result()
 
 
-async def run_sync_lifecycle_operation[T](func: Callable[..., T], /, *args: Any, _on_cancel: Callable[[], None] | None = None, **kwargs: Any) -> T:
+async def run_sync_lifecycle_operation[T](
+    func: Callable[..., T],
+    /,
+    *args: Any,
+    _on_cancel: Callable[[], None] | None = None,
+    _runner: Callable[..., Awaitable[T]] | None = None,
+    **kwargs: Any,
+) -> T:
     """Run blocking client work without letting cancellation outlive it.
 
     ``asyncio.to_thread`` cannot stop its worker when the awaiting task is
@@ -73,9 +80,12 @@ async def run_sync_lifecycle_operation[T](func: Callable[..., T], /, *args: Any,
     outer execution/request fence is allowed to release its client holder.
     Repeated cancellation is remembered and propagated only after the worker
     has terminated; a late worker failure is logged without replacing the
-    caller's cancellation.
+    caller's cancellation. Callers pass ``_runner`` when the blocking call waits
+    on a scope serializer lock: that wait must not occupy the default executor
+    the lock holder may need to finish its own offloaded work.
     """
-    operation_task = asyncio.create_task(asyncio.to_thread(func, *args, **kwargs))
+    runner = _runner if _runner is not None else asyncio.to_thread
+    operation_task = asyncio.create_task(runner(func, *args, **kwargs))
     try:
         return await asyncio.shield(operation_task)
     except asyncio.CancelledError as cancellation:
@@ -1010,7 +1020,13 @@ class SandboxLeaseManager:
                 sandbox.release_command_scope(owner_id)
 
     async def cancel_async(self, owner_id: str, *, reset: bool = False) -> None:
-        await run_sync_lifecycle_operation(self.cancel, owner_id, reset=reset)
+        """Cancel one execution without parking its scope-lock wait on the default executor."""
+        await run_sync_lifecycle_operation(
+            self.cancel,
+            owner_id,
+            reset=reset,
+            _runner=self._serializer.run_on_executor,
+        )
 
     def release(self, owner_id: str, *, expected_ref: SandboxInstanceRef | None = None) -> None:
         """Release this execution and settle earlier failed returns of its exact clients."""
@@ -1050,9 +1066,15 @@ class SandboxLeaseManager:
                     self._release_if_idle(binding.resource, owner_id)
 
     async def release_async(self, owner_id: str, *, expected_ref: SandboxInstanceRef | None = None) -> None:
-        """Release a lease without blocking the caller's event loop."""
+        """Release a lease without blocking the caller's event loop.
+
+        ``release`` waits on the per-scope serializer lock. That wait belongs on
+        the serializer's dedicated executor: on the default executor, queued
+        cleanup can starve the lock holder's own offloaded work (for example a
+        cancelled acquire's rollback), so neither side can make progress.
+        """
         kwargs = {"expected_ref": expected_ref} if expected_ref is not None else {}
-        release_task = asyncio.create_task(asyncio.to_thread(self.release, owner_id, **kwargs))
+        release_task = asyncio.create_task(self._serializer.run_on_executor(self.release, owner_id, **kwargs))
         try:
             await asyncio.shield(release_task)
         except asyncio.CancelledError as cancellation:

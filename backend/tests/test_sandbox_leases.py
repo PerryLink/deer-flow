@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 
@@ -1364,6 +1365,62 @@ async def test_repeated_cancellation_waits_for_async_release_reconciliation() ->
     finally:
         allow_release.set()
         manager.close()
+
+
+async def _wait_for_scope_waiter(manager: SandboxLeaseManager, key: tuple[str, str], *, timeout: float = 5.0) -> None:
+    """Wait until async cleanup is queued behind the held scope lock."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while loop.time() < deadline:
+        entry = manager._serializer._table.get(key)
+        if entry is not None and entry.refs >= 2:
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("async cleanup did not wait on the scope serializer")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("operation", ["release", "cancel"])
+async def test_async_cleanup_waits_for_scope_lock_off_default_executor(operation: str) -> None:
+    """Cleanup queued on a scope lock must not occupy the lock holder's executor.
+
+    ``release_async`` and ``cancel_async`` serialize on the per-scope lock. If
+    that wait runs on the default executor, a saturated pool lets cleanup
+    starve the holder's own offloaded work (for example the rollback of a
+    cancelled acquire), and neither side can make progress.
+    """
+    loop = asyncio.get_running_loop()
+    previous_executor = loop._default_executor
+    executor = ThreadPoolExecutor(max_workers=1)
+    loop.set_default_executor(executor)
+    provider = _LeaseProvider()
+    manager = SandboxLeaseManager(provider)
+    key = ("user-1", "thread-1")
+    cleanup: asyncio.Task[None] | None = None
+    try:
+        manager.retain("owner", "shared", thread_id="thread-1", user_id="user-1")
+        async with manager._serializer.hold_async(key):
+            if operation == "release":
+                cleanup = asyncio.create_task(manager.release_async("owner"))
+            else:
+                cleanup = asyncio.create_task(manager.cancel_async("owner", reset=True))
+            await _wait_for_scope_waiter(manager, key)
+            assert await asyncio.wait_for(asyncio.to_thread(lambda: "holder work"), timeout=2) == "holder work"
+        await asyncio.wait_for(cleanup, timeout=5)
+        if operation == "release":
+            assert manager.binding_for("owner") is None
+            assert provider.release_calls == ["shared"]
+        else:
+            assert manager.binding_for("owner") == "shared"
+            assert provider.sandbox.released_scopes == ["owner"]
+    finally:
+        if cleanup is not None and not cleanup.done():
+            cleanup.cancel()
+            await asyncio.gather(cleanup, return_exceptions=True)
+        manager.close()
+        if previous_executor is not None:
+            loop.set_default_executor(previous_executor)
+        executor.shutdown(wait=True, cancel_futures=True)
 
 
 def test_new_acquire_waits_until_last_release_transition_finishes() -> None:

@@ -204,6 +204,14 @@ class TestAsyncContract:
         finally:
             serializer.close()
 
+    @pytest.mark.asyncio
+    async def test_run_on_executor_reports_closed_after_close(self):
+        serializer = AcquireSerializer()
+        serializer.close()
+        with pytest.raises(RuntimeError, match="closed") as error:
+            await serializer.run_on_executor(lambda: "never")
+        assert isinstance(error.value, AcquireSerializerClosed)
+
 
 async def _hold_once(serializer, key):
     async with serializer.hold_async(key):

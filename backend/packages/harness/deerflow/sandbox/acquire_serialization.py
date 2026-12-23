@@ -138,11 +138,33 @@ class AcquireSerializer[KeyT: Hashable]:
         ``to_thread`` bridge, so copy the calling context explicitly: without
         it, request-scoped ContextVars (e.g. the trace id bound by
         ``request_trace_context``) read as unset inside the worker thread.
+
+        The lease manager also runs its scope-locked cleanup here: like its
+        async acquires, waiting on a scope lock belongs on this executor rather
+        than the default executor the lock holder may need to finish.
         """
         loop = asyncio.get_running_loop()
         ctx = contextvars.copy_context()
         call = partial(func, *args, **kwargs)
-        return await loop.run_in_executor(self._executor, ctx.run, call)
+        with self._table_lock:
+            if self._closed:
+                raise AcquireSerializerClosed("AcquireSerializer is closed")
+        try:
+            future = loop.run_in_executor(self._executor, ctx.run, call)
+        except RuntimeError:  # executor shut down between the check and scheduling
+            if self._closed:
+                raise AcquireSerializerClosed("AcquireSerializer is closed") from None
+            raise
+        try:
+            return await future
+        except asyncio.CancelledError:
+            task = asyncio.current_task()
+            if future.cancelled() and self._closed and task is not None and task.cancelling() == 0:
+                # close() cancelled this queued job via cancel_futures. Report
+                # the documented closure error instead of a spurious
+                # CancelledError, as hold_async does for queued waits.
+                raise AcquireSerializerClosed("AcquireSerializer is closed") from None
+            raise
 
     @contextmanager
     def hold(self, key: KeyT) -> Iterator[None]:
