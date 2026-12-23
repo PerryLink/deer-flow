@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from datetime import UTC, datetime, timedelta
 
 import anyio
 import httpx
@@ -10,6 +11,7 @@ from _router_auth_helpers import make_authed_test_app
 from test_stream_bridge import REDIS_TEST_URL, _DelayedBlockingReadRedis, _FakeRedis, requires_redis
 
 from app.gateway.routers import thread_runs
+from deerflow.config.run_ownership_config import RunOwnershipConfig
 from deerflow.runtime import (
     ORPHAN_RECOVERY_STOP_REASON,
     RunManager,
@@ -17,6 +19,7 @@ from deerflow.runtime import (
     StreamEvent,
     StreamGap,
 )
+from deerflow.runtime.runs.manager import LEASE_ORPHAN_RECOVERY_ERROR
 from deerflow.runtime.stream_bridge.base import END_SENTINEL, HEARTBEAT_SENTINEL
 from deerflow.runtime.stream_bridge.redis import RedisStreamBridge
 
@@ -126,6 +129,44 @@ class _MissingThenTailBridge(_TailAfterExpiredHeartbeatBridge):
         yield StreamEvent(id="2-0", event="values", data={"tail": True})
         self.tail_consumed.set()
         yield END_SENTINEL
+
+
+def _owner_and_peer(store):
+    ownership = RunOwnershipConfig(heartbeat_enabled=True, lease_seconds=30, grace_seconds=10)
+    owner = RunManager(store=store, worker_id="gateway-former-owner", run_ownership_config=ownership)
+    peer = RunManager(store=store, worker_id="gateway-recovering-peer", run_ownership_config=ownership)
+    return owner, peer
+
+
+def _former_owner_bridge(prefix, *, producer_lease_recovery_enabled=False):
+    return RedisStreamBridge(
+        redis_url="redis://fake",
+        key_prefix=prefix,
+        heartbeat_interval=0.01,
+        client=_FakeRedis(),
+        producer_lease_recovery_enabled=producer_lease_recovery_enabled,
+    )
+
+
+async def _fence_owner(owner, store, record):
+    """Expire the row lease and let the owner's renewal tick fence its local record."""
+    expired = (datetime.now(UTC) - timedelta(seconds=60)).isoformat()
+    record.lease_expires_at = expired
+    store._runs[record.run_id]["lease_expires_at"] = expired
+    await owner._renew_leases()
+    assert record.ownership_lost
+    assert record.status == RunStatus.error
+    assert record.terminal_status_persisted is False
+
+
+async def _peer_recover(peer, bridge, run_id):
+    recovered = await peer.reconcile_orphaned_inflight_runs(
+        error=LEASE_ORPHAN_RECOVERY_ERROR,
+        stop_reason=ORPHAN_RECOVERY_STOP_REASON,
+    )
+    assert [record.run_id for record in recovered] == [run_id]
+    await bridge.publish_end(run_id)
+    await bridge.cleanup(run_id)
 
 
 @pytest.fixture
@@ -513,6 +554,130 @@ async def test_sse_rechecks_store_only_run_after_cleanup_before_first_read(
         await cleanup_bridge.cleanup(record.run_id)
         await peer.shutdown()
         await owner.shutdown()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("endpoint", ["join", "stream"])
+@pytest.mark.parametrize("with_cursor", [False, True])
+async def test_former_owner_reconnect_after_peer_recovery_reports_gap_or_end(endpoint, with_cursor):
+    """A former owner's fenced local record must not keep observers on a cleaned-up stream."""
+    from deerflow.runtime.runs.store.memory import MemoryRunStore
+
+    bridge = _former_owner_bridge(f"former-owner-{endpoint}-{with_cursor}")
+    store = MemoryRunStore()
+    owner, peer = _owner_and_peer(store)
+    record = await owner.create_or_reject("former-owner-thread")
+    run_id = record.run_id
+    try:
+        await owner.set_status(run_id, RunStatus.running)
+        await bridge.publish(run_id, "messages", "first")
+        cursor = None
+        if with_cursor:
+            helper = bridge.subscribe(run_id)
+            try:
+                cursor = (await anext(helper)).id
+            finally:
+                await helper.aclose()
+        await _fence_owner(owner, store, record)
+        await _peer_recover(peer, bridge, run_id)
+        # The route still resolves the former owner's retained fenced record.
+        assert (await owner.get(run_id)) is record
+
+        app = make_authed_test_app()
+        app.include_router(thread_runs.router)
+        app.state.run_manager = owner
+        app.state.stream_bridge = bridge
+        path = f"/api/threads/{record.thread_id}/runs/{run_id}/{endpoint}"
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            with anyio.fail_after(2):
+                response = await client.get(path, headers={"Last-Event-ID": cursor} if with_cursor else {})
+        assert response.status_code == 200
+        events = [line for line in response.text.splitlines() if line.startswith("event: ")]
+        if with_cursor:
+            assert events == ["event: gap"]
+            data = next(line.removeprefix("data: ") for line in response.text.splitlines() if line.startswith("data: "))
+            assert json.loads(data) == {
+                "code": "stream_replay_gap",
+                "run_id": run_id,
+                "requested_event_id": cursor,
+                "earliest_available_event_id": None,
+                "latest_available_event_id": None,
+                "recovery": "reload_durable_state",
+            }
+        else:
+            assert events == ["event: end"]
+        # The local copy still has its unconfirmed terminal status, proving the
+        # observer used the peer-restored durable outcome.
+        assert (await owner.get(run_id)) is record
+        assert record.status == RunStatus.error and record.stop_reason is None
+    finally:
+        await bridge.close()
+        await owner.shutdown(timeout=0)
+        await peer.shutdown(timeout=0)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("producer_lease_recovery_enabled", [False, True])
+async def test_former_owner_wait_finishes_after_peer_recovery_and_cleanup(producer_lease_recovery_enabled):
+    from app.gateway.services import wait_for_run_completion
+    from deerflow.runtime.runs.store.memory import MemoryRunStore
+
+    bridge = _former_owner_bridge(
+        f"former-owner-wait-{producer_lease_recovery_enabled}",
+        producer_lease_recovery_enabled=producer_lease_recovery_enabled,
+    )
+    store = MemoryRunStore()
+    owner, peer = _owner_and_peer(store)
+    record = await owner.create_or_reject("former-owner-thread")
+    run_id = record.run_id
+    try:
+        await owner.set_status(run_id, RunStatus.running)
+        await bridge.publish(run_id, "messages", "last")
+        await _fence_owner(owner, store, record)
+        await _peer_recover(peer, bridge, run_id)
+
+        with anyio.fail_after(2):
+            assert await wait_for_run_completion(bridge, record, _ConnectedRequest(), owner, apply_on_disconnect=False)
+        assert (await owner.get(run_id)) is record
+    finally:
+        await bridge.close()
+        await owner.shutdown(timeout=0)
+        await peer.shutdown(timeout=0)
+
+
+@pytest.mark.anyio
+async def test_former_owner_observer_waits_for_durable_outcome_not_local_fence():
+    """The local unconfirmed error must not finish an observer before the durable recovery lands."""
+    from app.gateway.services import sse_consumer
+    from deerflow.runtime.runs.store.memory import MemoryRunStore
+
+    bridge = _former_owner_bridge("former-owner-pending")
+    store = MemoryRunStore()
+    owner, peer = _owner_and_peer(store)
+    record = await owner.create_or_reject("former-owner-thread")
+    run_id = record.run_id
+    stream = None
+    try:
+        await owner.set_status(run_id, RunStatus.running)
+        await bridge.publish(run_id, "messages", "first")
+        await _fence_owner(owner, store, record)
+        # Stream gone while the durable row is still active: only the durable
+        # terminal outcome may finish the observer.
+        await bridge.cleanup(run_id)
+        stream = sse_consumer(bridge, record, _ConnectedRequest(), owner, apply_on_disconnect=False)
+        with anyio.fail_after(1):
+            assert await anext(stream) == ": heartbeat\n\n"
+            assert await anext(stream) == ": heartbeat\n\n"
+
+        await _peer_recover(peer, bridge, run_id)
+        with anyio.fail_after(2):
+            assert [frame async for frame in stream] == ["event: end\ndata: null\n\n"]
+    finally:
+        if stream is not None:
+            await stream.aclose()
+        await bridge.close()
+        await owner.shutdown(timeout=0)
+        await peer.shutdown(timeout=0)
 
 
 @pytest.mark.anyio

@@ -2640,6 +2640,35 @@ async def test_heartbeat_cancels_task_on_lease_loss():
 
 
 @pytest.mark.anyio
+async def test_get_durable_bypasses_fenced_local_record():
+    """Observers must read the durable outcome a peer wrote, not the fenced local copy."""
+    store = MemoryRunStore()
+    owner = _make_manager(store=store, worker_id="owner", run_ownership_config=_lease_config(heartbeat_enabled=True))
+    peer = _make_manager(store=store, worker_id="peer", run_ownership_config=_lease_config(heartbeat_enabled=True))
+    record = await owner.create_or_reject("thread-1")
+    await owner.set_status(record.run_id, RunStatus.running)
+    await owner._mark_ownership_lost(record, reason="lease expired", require_active=False)
+    store._runs[record.run_id]["lease_expires_at"] = (datetime.now(UTC) - timedelta(minutes=1)).isoformat()
+    recovered = await peer.reconcile_orphaned_inflight_runs(error="recovered by peer", stop_reason=ORPHAN_RECOVERY_STOP_REASON)
+    assert [run.run_id for run in recovered] == [record.run_id]
+
+    local = await owner.get(record.run_id)
+    assert local is record
+    assert local.status == RunStatus.error
+    assert local.ownership_lost and local.stop_reason is None and local.terminal_status_persisted is False
+
+    durable = await owner.get_durable(record.run_id)
+    assert durable is not None and durable.store_only
+    assert durable.status == RunStatus.error
+    assert durable.error == "recovered by peer"
+    assert durable.stop_reason == ORPHAN_RECOVERY_STOP_REASON
+    assert not durable.ownership_lost and durable.terminal_status_persisted
+
+    assert await RunManager().get_durable(record.run_id) is None
+    assert await owner.get_durable("no-such-run") is None
+
+
+@pytest.mark.anyio
 async def test_cancel_returns_taken_over_when_peer_claims_during_local_cancel():
     """When a peer's claim_for_takeover flips the row to error between this
     worker's in-memory cancel and the guarded update_status, cancel() must

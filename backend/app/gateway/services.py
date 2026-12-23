@@ -447,6 +447,33 @@ async def _terminal_record_stream_missing(bridge: StreamBridge, record: RunRecor
     )
 
 
+async def _durable_outcome_record(record: RunRecord, run_mgr: RunManager) -> RunRecord | None:
+    """Read the durable row when the observer's local record is not authoritative.
+
+    A worker that lost its run lease keeps a fenced local record whose terminal
+    status was never acknowledged. A peer may already have recovered the run,
+    so only the durable row can prove the outcome; ``run_mgr.get`` keeps
+    returning the local record for as long as this worker retains it.
+    """
+    if record.store_only or not record.ownership_lost:
+        return None
+    return await run_mgr.get_durable(record.run_id, user_id=record.user_id)
+
+
+async def _observer_start_record(record: RunRecord, run_mgr: RunManager) -> RunRecord:
+    """Resolve the durable outcome before an observer first probes the stream."""
+    durable = await _durable_outcome_record(record, run_mgr)
+    return durable if durable is not None else record
+
+
+async def _observer_outcome_record(record: RunRecord, run_mgr: RunManager) -> RunRecord | None:
+    """Return the record an observer should trust for terminal decisions."""
+    durable = await _durable_outcome_record(record, run_mgr)
+    if durable is not None:
+        return durable
+    return await run_mgr.get(record.run_id, user_id=record.user_id)
+
+
 async def _orphan_recovery_observed_after_heartbeat(
     record: RunRecord,
     run_mgr: RunManager,
@@ -467,12 +494,16 @@ async def _orphan_recovery_observed_after_heartbeat(
     plus an explicitly expired producer lease closes the crash window where the
     row committed but the process died before publishing END. Untracked streams
     retain the historical conservative behavior.
+
+    A fenced former owner's local record is not authoritative either: its local
+    terminal status was never acknowledged, so its outcome is read from the
+    durable row where a recovering peer records the recovery.
     """
-    refreshed = await run_mgr.get(record.run_id, user_id=record.user_id)
+    refreshed = await _observer_outcome_record(record, run_mgr)
     if check_missing_stream:
         # A peer's admission snapshot can still say running after the owner
         # finished and cleaned up. Reuse this heartbeat's owner-scoped read.
-        current = refreshed if record.store_only and refreshed is not None else record
+        current = refreshed if (record.store_only or record.ownership_lost) and refreshed is not None else record
         if await _terminal_record_stream_missing(bridge, current):
             return _TERMINAL_STREAM_MISSING
     if refreshed is None or not _run_is_terminal(refreshed):
@@ -3864,7 +3895,7 @@ async def sse_consumer(
             )
         return format_sse("end", None)
 
-    if await _terminal_record_stream_missing(bridge, record):
+    if await _terminal_record_stream_missing(bridge, await _observer_start_record(record, run_mgr)):
         yield missing_stream_frame()
         return
 
@@ -4043,7 +4074,7 @@ async def _consume_until_terminal(bridge: StreamBridge, record: RunRecord, run_m
     """
     # Probe in the consumer task so memory cleanup cannot run between the
     # check and subscribe, which would recreate an empty stream.
-    if await _terminal_record_stream_missing(bridge, record):
+    if await _terminal_record_stream_missing(bridge, await _observer_start_record(record, run_mgr)):
         return True
 
     resume_from_event_id: str | None = None
@@ -4061,7 +4092,7 @@ async def _consume_until_terminal(bridge: StreamBridge, record: RunRecord, run_m
                     # event replay. Resume at the retained tail rather than
                     # treating a bridge gap as a client disconnect.
                     if entry.latest_available_event_id is None:
-                        current = await run_mgr.get(record.run_id, user_id=record.user_id) if record.store_only else record
+                        current = await _observer_outcome_record(record, run_mgr) if record.store_only or record.ownership_lost else record
                         if current is not None and await _terminal_record_stream_missing(bridge, current):
                             return True
                     resume_from_event_id = entry.latest_available_event_id

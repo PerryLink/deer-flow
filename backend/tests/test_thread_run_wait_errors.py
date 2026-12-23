@@ -210,6 +210,37 @@ async def test_store_backed_wait_without_stored_step_limit_message_returns_step_
 
 
 @pytest.mark.asyncio
+async def test_fenced_former_owner_wait_reads_the_durable_outcome():
+    """A /wait retry on the former owner returns the peer-recovered outcome, not its fenced local copy."""
+    record = RunRecord(
+        run_id="run-1",
+        thread_id="thread-1",
+        assistant_id=None,
+        status=RunStatus.error,
+        on_disconnect=DisconnectMode.cancel,
+        ownership_lost=True,
+        terminal_status_persisted=False,
+    )
+    durable_error = "Run lease expired — owning worker is unreachable."
+    store = SimpleNamespace(
+        get=AsyncMock(
+            return_value={
+                "status": "error",
+                "error": durable_error,
+                "stop_reason": "orphan_recovered",
+            }
+        )
+    )
+
+    refreshed = await thread_runs._refresh_store_backed_run(SimpleNamespace(_store=store), record)
+
+    payload = thread_runs.serialize_wait_run_status(refreshed)
+    assert payload["status"] == "error"
+    assert payload["error"] == durable_error
+    assert refreshed.stop_reason == "orphan_recovered"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("stored_error", "stop_reason"),
     [(None, "recursion_capped"), ("", None)],

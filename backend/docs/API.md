@@ -404,7 +404,8 @@ status payload rather than the latest thread checkpoint: a later run on the
 same thread may have advanced the head, and `/wait` does not claim that head
 as this run's result. Even if the event stream expires before the retry reads
 its first event, `/wait` returns the durable status after completion, not the
-status at admission time. The original creating `/wait` still
+status at admission time. This also covers a retry routed back to the original
+worker after it lost its run lease and a peer recovered the run. The original creating `/wait` still
 reads the checkpoint identified by its worker, even if a later run finishes first.
 If that checkpoint is unavailable, it returns the run status and error.
 Retrying a finished run whose SSE log is gone emits a `gap` frame

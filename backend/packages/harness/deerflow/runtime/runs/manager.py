@@ -1304,6 +1304,35 @@ class RunManager:
             raise_on_store_error=raise_on_store_error,
         )
 
+    async def get_durable(
+        self,
+        run_id: str,
+        *,
+        user_id: str | None = None,
+    ) -> RunRecord | None:
+        """Return the durable run record, bypassing this worker's local copy.
+
+        ``get`` answers from the local registry first. A worker that lost its
+        run lease keeps a fenced local record whose terminal status was never
+        acknowledged, so it cannot tell an observer whether a peer has since
+        recovered the run. The durable row can, and observers of a fenced
+        record read it through this method.
+        """
+        if self._store is None:
+            return None
+        try:
+            row = await self._store.get(run_id, user_id=user_id)
+        except Exception:
+            logger.warning("Failed to hydrate durable run %s from store", run_id, exc_info=True)
+            return None
+        if row is None:
+            return None
+        try:
+            return self._record_from_store(row)
+        except Exception:
+            logger.warning("Failed to map durable store row for run %s", run_id, exc_info=True)
+            return None
+
     async def list_by_thread(
         self,
         thread_id: str,

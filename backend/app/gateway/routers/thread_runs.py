@@ -221,8 +221,13 @@ def _scope_http_run_idempotency_key(request: Request, thread_id: str, key: str |
 
 
 async def _refresh_store_backed_run(run_mgr: Any, record: Any) -> Any:
-    """Overlay durable status/error/stop reason onto a hydrated store-only record."""
-    if not getattr(record, "store_only", False):
+    """Overlay durable status/error/stop reason onto an observer record.
+
+    Store-only handles hold another worker's admission snapshot, and a former
+    owner's fenced local record holds a terminal status that was never
+    acknowledged. A peer may have recovered the run since either was created.
+    """
+    if not (getattr(record, "store_only", False) or getattr(record, "ownership_lost", False)):
         return record
     store = getattr(run_mgr, "_store", None)
     get = getattr(store, "get", None)
